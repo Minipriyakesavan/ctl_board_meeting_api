@@ -1,0 +1,103 @@
+# Backend services only — the UI (ctl-board-ui) runs separately against http://localhost:8000.
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    # 5433 on the host, not 5432: a native Windows Postgres service already owns 5432 on this
+    # machine, so a host process connecting to localhost:5432 was silently hitting that instead
+    # of this container. Containers still reach this one at postgres:5432 (unaffected).
+    ports: ["5433:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # S3-compatible storage. MinIO's community images are no longer free to pull (vendor moved
+  # to a paid product in 2025); SeaweedFS is the free, self-hosted, S3-compatible replacement.
+  # ponytail: dev mode runs the S3 gateway without auth/bucket setup — add access keys and a
+  # bucket-create step when the first real upload feature (W2) needs them.
+  minio:
+    image: chrislusf/seaweedfs
+    command: server -s3 -dir=/data -s3.port=9000
+    volumes:
+      - minio-data:/data
+    ports: ["9000:9000"]
+    healthcheck:
+      # 127.0.0.1, not localhost: seaweedfs binds IPv4 only, but localhost resolves IPv6 first here.
+      test: ["CMD", "nc", "-z", "127.0.0.1", "9000"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  mailpit:
+    image: axllent/mailpit
+    ports: ["1025:1025", "8025:8025"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8025/readyz"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      CTL_DOCS_PATH: /ctl-docs
+    volumes:
+      - ./app:/app/app
+      - ./alembic:/app/alembic
+      - ./alembic.ini:/app/alembic.ini
+      - ./tests:/app/tests
+      - ./pyproject.toml:/app/pyproject.toml
+      # Real CTL board documents (W2-07: real files never enter Git or CI) — read-only.
+      - ../CTL-Docs:/ctl-docs:ro
+    ports: ["8000:8000"]
+    # Migrate on every start so a fresh `docker compose up` has tables without a manual step.
+    command: sh -c "python -m alembic upgrade head && uvicorn app.main:app --reload --host 0.0.0.0 --port 8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  worker:
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      CTL_DOCS_PATH: /ctl-docs
+    volumes:
+      - ./app:/app/app
+      - ./alembic:/app/alembic
+      - ./alembic.ini:/app/alembic.ini
+      - ../CTL-Docs:/ctl-docs:ro
+    command: python -m app.jobs.worker
+    depends_on:
+      redis:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  minio-data:

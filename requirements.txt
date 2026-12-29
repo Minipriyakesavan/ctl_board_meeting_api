@@ -1,0 +1,23 @@
+fastapi>=0.115.0
+python-multipart>=0.0.9  # file uploads (executive reports)
+uvicorn[standard]>=0.32.0
+pydantic>=2.9.0
+SQLAlchemy>=2.0.0
+alembic>=1.14.0
+psycopg[binary]>=3.2.0
+rq>=2.0.0
+httpx>=0.28.0
+python-dotenv>=1.0.0
+tzdata>=2024.1
+argon2-cffi>=23.1
+pymupdf>=1.24.0
+pymupdf4llm>=1.28,!=2.0
+python-docx>=1.1.0
+python-pptx>=1.0.0
+openpyxl>=3.1.0
+xlrd>=2.0
+olefile>=0.47
+pytesseract>=0.3.10
+redis>=5.0.0
+croniter>=2.0.0
+python-dateutil>=2.8.0

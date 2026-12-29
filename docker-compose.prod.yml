@@ -1,0 +1,107 @@
+# Production stack: postgres/redis/storage + api + worker. No ports published except what an
+# operator needs for admin access — nginx (ctl-board-ui's docker-compose.prod.yml, on the same
+# "ctl-board-net" network) is the only public entry point, proxying /api to "api" by hostname.
+#
+# Bring-up, once per server:
+#   docker network create ctl-board-net
+#   cp .env.production.example .env.production   # then fill in real values, see its comments
+#   docker compose --env-file .env.production -f docker-compose.prod.yml up -d --build
+#   cd ../ctl-board-ui && docker compose -f docker-compose.prod.yml up -d --build
+#
+# --env-file is required (not just env_file: in the services below) — compose only reads plain
+# .env for ${VAR} substitution in this file itself (e.g. ${CTL_DOCS_HOST_PATH} in the api
+# service's volumes:) unless told otherwise. Verified end to end: login, cookies, and real
+# document data all round-trip correctly through this stack + nginx.
+#
+# Not done here yet (follow-up): TLS termination needs a real domain + certificate — nginx
+# serves plain HTTP on :80 until then. Nightly pg_dump/storage backup scripts are also pending.
+
+networks:
+  ctl-board-net:
+    external: true
+    name: ${CTL_BOARD_NETWORK:-ctl-board-net}
+
+volumes:
+  pgdata:
+  minio-data:
+
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    env_file: .env.production
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks: [ctl-board-net]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7
+    restart: unless-stopped
+    networks: [ctl-board-net]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # S3-compatible storage — SeaweedFS (see dev docker-compose.yml for why, not MinIO).
+  minio:
+    image: chrislusf/seaweedfs
+    restart: unless-stopped
+    command: server -s3 -dir=/data -s3.port=9000
+    volumes:
+      - minio-data:/data
+    networks: [ctl-board-net]
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "9000"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build: .
+    restart: unless-stopped
+    env_file: .env.production
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      CTL_DOCS_PATH: /ctl-docs
+    volumes:
+      # Set CTL_DOCS_HOST_PATH in .env.production to the server's real path to the documents
+      # folder (W2-07: real files never enter Git or CI — this mount is how they reach the
+      # container without ever being copied into a repo or image).
+      - ${CTL_DOCS_HOST_PATH}:/ctl-docs:ro
+    networks: [ctl-board-net]
+    # No --reload (dev-only) and no --workers beyond 2 — 10 users is a light load.
+    command: sh -c "python -m alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  worker:
+    build: .
+    restart: unless-stopped
+    env_file: .env.production
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      CTL_DOCS_PATH: /ctl-docs
+    volumes:
+      - ${CTL_DOCS_HOST_PATH}:/ctl-docs:ro
+    networks: [ctl-board-net]
+    command: python -m app.jobs.worker
+    depends_on:
+      redis:
+        condition: service_healthy
